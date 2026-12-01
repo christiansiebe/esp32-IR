@@ -9,6 +9,7 @@ on:
     paths-ignore:
       - 'remote-shell/**'
       - 'docs/**'
+      - '.github/**'
       - 'fleet/**'
       - 'automations/**'
       - '.openhands/**'
@@ -19,6 +20,7 @@ on:
     paths-ignore:
       - 'remote-shell/**'
       - 'docs/**'
+      - '.github/**'
       - 'fleet/**'
       - 'automations/**'
       - '.openhands/**'

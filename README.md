@@ -20,6 +20,40 @@ No data is lost across radio gaps, restarts or OTA: the receiver pulls the
 minutes it missed from the sender over ESP-NOW and merges them into its own
 store (see `AGENTS.md`, section "History backfill").
 
+## System architecture / data flow
+
+```
+  Electricity meter (eHZ) ─────────  IR / optical head ──► UART1 (GPIO16, 9600 8N1)
+                                                           │
+                                                           ▼
+                                                       [ Sender ]
+                                          reads SML telegrams, decodes OBIS values
+                                          keeps its own minute history in SPIFFS
+                                          adaptive light sleep between bursts
+                                                           │
+                                           ESP-NOW broadcast (no Wi-Fi/IP of its own;
+                                                           channel: see Kconfig)
+                                           │                    ▲
+                                           ▼                    │
+                                      [ Receiver ] ─────────────┘
+                                          (ESP32 classic or ESP32-C6)
+                                          merges missed minutes (history backfill)
+                                          │
+                                          ├── SPIFFS minute history  "storage"
+                                          │    partition (0x320000; up to ~20 days)
+                                          │
+                                          └── Wi-Fi dashboard (SoftAP ESP32-IR-Meter
+                                               and/or home-WLAN station) via mDNS
+                                               esp32-meter.local
+                                               │
+                                               ├── MQTT → Home Assistant
+                                               ├── /update (local image upload)
+                                               └── /update-sender (relay to sender)
+```
+
+Both roles come from one source tree; the target/role knobs live in
+`sdkconfig.defaults`, `sdkconfig.defaults.esp32c6` and `main/Kconfig.projbuild`.
+
 ## Hardware
 
 - ESP32 (classic), 4 MB flash, **no PSRAM** required.
