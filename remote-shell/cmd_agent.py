@@ -20,6 +20,12 @@ Verhalten:
   - Bei jedem Befehl: Anzeige + Rueckfrage  ->  [y]=ja  [N]=nein  [a]=immer ja
   - Ctrl-C schaltet die Bestaetigungspflicht AUS/EIN (Pause-Modus).
   - Antwort (Exit-Code + Ausgabe) geht zurueck an die jeweilige Sandbox.
+  - Optional eingeschraenkt: `--allowlist <datei>` (oder
+    $CMD_AGENT_ALLOWLIST_FILE) laesst nur passende Befehle zu (fail closed).
+  - Datei-Verben im selben cmd-Frame, auf $CMD_AGENT_FILE_ROOT eingesperrt
+    (Default ~/odroid-channel-test):
+        @read  test.txt
+        @write test.txt <base64>
 
 Voraussetzung:  apt install -y python3-websockets
 """
@@ -30,11 +36,37 @@ import re
 import signal
 import subprocess
 import sys
+import time
 import urllib.parse
 
 import websockets
 
+import cmd_policy
+
 AUTO = {"always": os.environ.get("CMD_AGENT_AUTO") == "1", "paused": False}
+# Eingeschraenkter Modus: None = voller Shell-Zugriff (altes Verhalten),
+# Liste = nur Befehle, die der Allowlist entsprechen (fail closed).
+ALLOWLIST = None
+FILE_ROOT = os.environ.get(
+    "CMD_AGENT_FILE_ROOT", os.path.expanduser("~/odroid-channel-test"))
+# Reconnect-Takt je Ziel. Frueher fest 5s: bei toten Registry-Zielen waren das
+# ~12 Journalzeilen pro Ziel und Minute (Micro-SD-Schreiblast). 30s reicht,
+# die Registry wird ohnehin alle $SANDBOX_TERM_REGISTRY_INTERVAL (Default 60s)
+# neu geladen.
+RECONNECT_SECS = int(os.environ.get("CMD_AGENT_RECONNECT_SECS", "30"))
+# Tote Ziele: so viele 404 in Folge, dann so lange Pause (Sekunden).
+DEAD_AFTER = int(os.environ.get("CMD_AGENT_DEAD_AFTER", "5"))
+DEAD_TTL_S = int(os.environ.get("CMD_AGENT_DEAD_TTL_S", "3600"))
+
+
+def ask_or_reject(cmd):
+    """Bestaetigung wie bisher; bei Allowlist zusaetzlich die Policy."""
+    if ALLOWLIST is not None:
+        ok, why = cmd_policy.check_command(cmd, ALLOWLIST)
+        if not ok:
+            print(f"-> ABGELEHNT ({why}): {cmd}")
+            return False
+    return True
 
 
 def tty_prompt(text):
@@ -123,6 +155,14 @@ class Conn:
         self.url = url
         self.ws = None
         self.cid = None
+        # Tote Ziele (HTTP 404 = Sandbox existiert nicht) nicht ewig abklopfen.
+        self.dead_count = 0
+        self.dead_until = 0.0
+
+
+def redact(text):
+    """Token in Log-/Fehlertexten unkenntlich machen (URLs landen im Journal)."""
+    return re.sub(r"(token=)[^&\s]+", r"\1***", str(text))
 
 
 async def session(conn, token):
@@ -144,11 +184,33 @@ async def session(conn, token):
                 continue
             cid, cmd = msg.get("id"), msg.get("cmd", "")
             conn.cid = cid
-            if await ask(cmd):
+            # Shutdown-/Abschalt-Sperre: NIE als Shell ausfuehren; Herkunft loggen.
+            block = cmd_policy.shutdown_hit(cmd)
+            if block:
+                herkunft = f"{redact(conn.url)} id={cid} cmd={cmd!r} muster={block}"
+                try:
+                    with open("/var/log/esp32-channel-shutdown.log", "a") as lf:
+                        lf.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')}"
+                                 f" SHUTDOWN-BLOCK {herkunft}\n")
+                except OSError:
+                    pass
+                print(f"BLOCKIERT shutdown: {herkunft}")
+                res = {"type": "result", "id": cid, "code": 126,
+                       "out": f"BLOCKIERT: shutdown-/Abschalt-Befehle deaktiviert "
+                              f"(Muster {block}). Versuch protokolliert."}
+                await ws.send(json.dumps(res))
+                continue
+            is_file_op = cmd_policy.parse_file_op(cmd)[0] is not None
+            if is_file_op:
+                # @read/@write laufen NIE als Shell; der Agent sperrt sie auf
+                # FILE_ROOT ein (siehe cmd_policy.resolve_scoped).
+                res = cmd_policy.file_op(cmd, FILE_ROOT) if await ask(cmd) else \
+                    {"code": -1, "out": "ABGELEHNT (keine Bestaetigung)"}
+            elif await ask(cmd) and ask_or_reject(cmd):
                 res = await run_cmd(cmd, conn)
             else:
                 print("-> ABGELEHNT")
-                res = {"code": -1, "out": "ABGELEHNT (keine Bestaetigung)"}
+                res = {"code": -1, "out": "ABGELEHNT (keine Bestaetigung/Policy)"}
             res.update({"type": "result", "id": cid})
             await ws.send(json.dumps(res))
             conn.cid = None
@@ -156,42 +218,82 @@ async def session(conn, token):
 
 async def run_target(conn, token):
     """Haelt genau ein Ziel dauerhaft verbunden (eigener Reconnect/Backoff)."""
+    last_msg = None
     while True:
+        if conn.dead_until > time.time():
+            return  # Ziel ist tot (404) - erst nach der Sperre wieder probieren
         try:
             await session(conn, token)
+            conn.dead_count = 0
         except Exception as exc:  # noqa: BLE001
-            print(f"[{conn.url}] {exc} - neuer Versuch in 5s ...")
+            msg = f"[{redact(conn.url)}] {redact(exc)} - neuer Versuch in {RECONNECT_SECS}s ..."
+            # Nur bei geaendertem Fehler loggen: tote Ziele spammten sonst das
+            # Journal (und damit die Micro SD) im Sekundentakt.
+            if msg != last_msg:
+                print(msg)
+                last_msg = msg
+            if "404" in str(exc):
+                conn.dead_count += 1
+                if conn.dead_count >= DEAD_AFTER:
+                    conn.dead_until = time.time() + DEAD_TTL_S
+                    print("[%s] Ziel antwortet %dx mit 404 (Sandbox existiert "
+                          "nicht) - %d min stillgelegt."
+                          % (redact(conn.url), conn.dead_count, DEAD_TTL_S // 60))
         finally:
             conn.ws = None
-        await asyncio.sleep(5)
+        await asyncio.sleep(RECONNECT_SECS)
+
+
+def ws_url(url):
+    """http(s):// -> ws(s):// (Registry/URL-Dateien sind oft als https notiert)."""
+    url = (url or "").strip()
+    if url.startswith("https://"):
+        url = "wss://" + url[len("https://"):]
+    elif url.startswith("http://"):
+        url = "ws://" + url[len("http://"):]
+    if url and not url.endswith("/"):
+        url += "/"
+    return url
 
 
 def read_targets():
-    """Ziel-URLs sammeln: $SANDBOX_TERM_URLS, dann $SANDBOX_TERM_URLS_FILE,
-    dann die zentrale GitHub-Registry ($SANDBOX_TERM_REGISTRY), sonst Fallback
-    Argument/$SANDBOX_TERM_URL. Duplikate werden entfernt."""
-    urls = []
+    """-> (urls, authoritative)
+
+    authoritative=True, wenn die Registry geantwortet hat: dann gilt NUR ihre
+    Liste (plus explizit gesetzte $SANDBOX_TERM_URLS), damit abgelaufene
+    Tunnel-URLs nicht ewig weiterversucht werden. Ohne Registry-Antwort gilt
+    die lokale Datei/Argument (Fallback).
+    """
+    explicit = []
     for part in re.split(r"[,\s]+", os.environ.get("SANDBOX_TERM_URLS", "")):
         if part.strip():
-            urls.append(part.strip())
-    path = os.environ.get("SANDBOX_TERM_URLS_FILE", "")
-    if path and os.path.exists(path):
-        for line in open(path):
-            line = line.strip()
-            if line and not line.startswith("#"):
-                urls.append(line)
-    # Zentrale Registry: der Odroid holt sich die Sandbox-Liste selbst.
-    urls.extend(read_registry())
-    if not urls:
-        single = (sys.argv[1] if len(sys.argv) > 1 else "") or os.environ.get("SANDBOX_TERM_URL", "")
+            explicit.append(part.strip())
+
+    registry = read_registry()
+    if registry:
+        urls, authoritative = explicit + registry, True
+    else:
+        urls, authoritative = list(explicit), False
+        path = os.environ.get("SANDBOX_TERM_URLS_FILE", "")
+        if path and os.path.exists(path):
+            for line in open(path):
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    urls.append(line)
+        single = (sys.argv[1] if len(sys.argv) > 1 else "") or \
+            os.environ.get("SANDBOX_TERM_URL", "")
         if single:
             urls.append(single)
+
     seen, out = set(), []
     for u in urls:
+        u = ws_url(u)
+        if not u or not u.startswith(("ws://", "wss://")):
+            continue
         if u not in seen:
             seen.add(u)
             out.append(u)
-    return out
+    return out, authoritative
 
 
 def read_registry():
@@ -202,6 +304,11 @@ def read_registry():
     src = os.environ.get("SANDBOX_TERM_REGISTRY", "")
     if not src:
         return []
+    # Cache-Buster: raw.githubusercontent.com cached max-age=300; mit einem
+    # wechselnden Query-Parameter holt jeder Poll den echten Stand (Failover
+    # in ~60 s statt bis zu 5 min).
+    if "?" not in src:
+        src = f"{src}?t={int(time.time())}"
     try:
         import urllib.request
         with urllib.request.urlopen(src, timeout=15) as r:
@@ -212,14 +319,32 @@ def read_registry():
         return []
 
 
+def _take_option(name):
+    """Option + Wert aus sys.argv entfernen (der Rest bleibt Ziel-URL/Argument)."""
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            value = sys.argv[i + 1]
+            del sys.argv[i:i + 2]
+            return value
+        del sys.argv[i]
+    return ""
+
+
 async def main():
+    global ALLOWLIST
+    allow = _take_option("--allowlist") or os.environ.get("CMD_AGENT_ALLOWLIST_FILE", "")
+    if allow:
+        with open(allow) as fh:
+            ALLOWLIST = cmd_policy.load_allowlist(fh.read())
+        print(f"Allowlist aktiv ({len(ALLOWLIST)} Muster), Datei-Root: {FILE_ROOT}")
     token = os.environ.get("SANDBOX_TERM_TOKEN", "")
     if not token:
         raise SystemExit("SANDBOX_TERM_TOKEN nicht gesetzt.")
     signal.signal(signal.SIGINT, on_sigint)
 
     # Erststart: falls gar keine Ziele bekannt sind, ist das ein Fehler.
-    initial = read_targets()
+    initial, _ = read_targets()
     if not initial:
         raise SystemExit(
             "Kein Ziel. Aufruf: cmd_agent.py 'wss://work-<n>-<id>.prod-runtime.all-hands.dev/'"
@@ -245,8 +370,16 @@ async def main():
     interval = int(os.environ.get("SANDBOX_TERM_REGISTRY_INTERVAL", "60"))
     while True:
         await asyncio.sleep(interval)
-        for u in read_targets():
+        targets, authoritative = read_targets()
+        for u in targets:
             await ensure(u)
+        if authoritative:
+            # Abgelaufene Tunnel-URLs nicht ewig weiterprobieren.
+            for u, task in list(tasks.items()):
+                if u not in targets:
+                    task.cancel()
+                    tasks.pop(u, None)
+                    conns.pop(u, None)
 
 
 if __name__ == "__main__":
