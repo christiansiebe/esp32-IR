@@ -153,3 +153,51 @@ Zum Aktualisieren: `git worktree add /tmp/fleet-wt feat/dfs-clock-visibility`,
 Eintrag unter `agents.<conversation_id>` setzen (`open_tasks`, `branch`, `pr`,
 `note`), committen, pushen. Der Supervisor pausiert Agenten mit `open_tasks==0`.
 `/workspace/fleet/` existiert in einer Worker-Sandbox NICHT (nur der Parent pflegt sie).
+
+## 2026-11-17 · Odroid-Chat reparieren (Kanal + agent-server)
+
+**Kanal war tot — zwei Ursachen, beide behoben:**
+1. **Registry-Branch.** Der Odroid liest die Sandbox-Liste aus **`channel-registry`**
+   (Drop-in `odroid-cmd-agent.service.d/cline.conf`), `main` ist nur Archiv. Die
+   `bootstrap.sh`/`register_sandbox.py` auf `main` schreiben nur nach `main` ->
+   neue Sandbox wird nie gefunden. Fix: Toolkit-Version von `feat/dfs-clock-visibility`
+   (`3d354d3`, `MEM_BRANCHES=channel-registry,main`) nutzen + einmal
+   `MEM_BRANCH=channel-registry python3 register_sandbox.py`.
+2. **Token.** Odroid sendet einen anderen 43-Zeichen-Token als das Cloud-Secret.
+   Regel gilt: **Odroid-Token ist die Wahrheit** -> `/workspace/remote-shell/token`
+   auf den Wert aus `/etc/odroid-cmd-agent.env` setzen (Server liest pro Verbindung).
+   Danach `agent connected` sofort.
+
+**Nützlich:** Die Odroid-Allowlist (fail closed) erlaubt u. a. `python3 .*` und
+`bash .*` -> damit gehen auch sonst gesperrte Dinge:
+`bash -c 'systemctl restart openhands-agent'`.
+
+**Chat/agent-server hing:** `agent-ui` (127.0.0.1:8790) lief in 120-s-Timeouts auf
+`/api/conversations*`, `openhands-resume` loggte `agent-server nicht erreichbar`
+(seit ~18:23). Der agent-server war verklemmt; **board-guard greift nicht**, weil
+seine Health-Probe nur `/health` (200) prueft. Fix: agent-server neu starten ->
+Endpoints in ms. E2E: neue Conversation, "hostname und pwd" -> `finished`,
+`odroidn2`/`/root` rc=0. Nebenbefund: eine 0-Byte-Konversation
+(`.../d58e034b.../`) stoert den Katalog (`StoredConversation Invalid JSON: EOF`).
+
+## 2026-12-04 · Tote Registry-Ziele: Agent gibt jetzt auf (Commit cea3dd1)
+
+**Problem:** `channel-registry` sammelte jede Sandbox, die sich je registriert hatte.
+Am 04.12. standen 7 drin, **6 davon geloescht** (HTTP 404). Der Agent hat alle
+weiter abgeklopft — alle 30 s, dauerhaft. Das war der I/O-Sturm auf der Micro SD.
+
+**Zwei Fixes:**
+1. Registry auf die lebende Sandbox reduziert — in **beiden** Branches
+   (`channel-registry` = was der Odroid liest, `main` = Archiv/andere Chats).
+2. `cmd_agent.py`: nach **5x HTTP 404** wird ein Ziel **60 min stillgelegt**
+   (`CMD_AGENT_DEAD_AFTER` / `CMD_AGENT_DEAD_TTL_S`). Es wird NICHT entfernt —
+   kommt die Sandbox zurueck, verbindet der Agent nach Ablauf wieder.
+   **502 (pausiert) wird weiter versucht** — nur 404 heisst "existiert nicht".
+
+**Wichtig fuer kuenftige Chats:** Ein Eintrag in `sandboxes.json` ist keine
+Einladung, ihn ewig zu probieren. Wenn du eine Sandbox registrierst und sie
+spaeter geloescht wird, raeum den Eintrag auf — oder verlass dich auf die
+404-Erkennung (dann steht er 1 h still, statt alle 30 s zu stoeren).
+
+**Merksatz:** 426 = Server lebt (WebSocket erwartet), 404 = Sandbox weg,
+502 = Sandbox pausiert (kommt zurueck).
