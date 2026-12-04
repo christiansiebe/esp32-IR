@@ -1,40 +1,8 @@
 {
-  "updated": "2026-10-19T19:37:41Z",
+  "updated": "2026-12-04T19:35:21Z",
   "sandboxes": {
-    "hpvmjoudkabtodeh": {
-      "url": "wss://work-2-hpvmjoudkabtodeh.prod-runtime.all-hands.dev/",
-      "updated": "2026-10-19T19:37:41Z"
-    },
-    "eyucxgcbwzgiwguk": {
-      "url": "wss://work-2-eyucxgcbwzgiwguk.prod-runtime.all-hands.dev/",
-      "updated": "2026-10-19T19:37:41Z"
-    },
-    "rdmpwyegptmsiljf": {
-      "url": "wss://work-2-rdmpwyegptmsiljf.prod-runtime.all-hands.dev/",
-      "updated": "2026-10-19T19:37:41Z"
-    },
-    "sglfzjvyoyxniivf": {
-      "url": "wss://work-2-sglfzjvyoyxniivf.prod-runtime.all-hands.dev/",
-      "updated": "2026-10-19T19:37:41Z"
-    },
-    "jtwohhimbpfwbzbj": {
-      "url": "wss://work-2-jtwohhimbpfwbzbj.prod-runtime.all-hands.dev/",
-      "updated": "2026-10-19T19:37:41Z"
-    },
-    "zfzbyyvbmrqnegxc": {
-      "url": "wss://work-2-zfzbyyvbmrqnegxc.prod-runtime.all-hands.dev/",
-      "updated": "2026-10-19T19:37:41Z"
-    },
-    "luxgrrvjguwrimvy": {
-      "url": "wss://work-2-luxgrrvjguwrimvy.prod-runtime.all-hands.dev/",
-      "updated": "2026-10-19T19:37:41Z"
-    },
     "oyeledtgirdpckey": {
       "url": "wss://work-2-oyeledtgirdpckey.prod-runtime.all-hands.dev/",
-      "updated": "2026-10-19T19:37:41Z"
-    },
-    "huxzgnyykzwxxryk": {
-      "url": "wss://work-2-huxzgnyykzwxxryk.prod-runtime.all-hands.dev/",
       "updated": "2026-10-19T19:37:41Z"
     }
   },
