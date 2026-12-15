@@ -87,6 +87,23 @@ trap 'rm -rf "$out"' EXIT
 
 "$out/test_history_rebuild"
 
+# History auto-reclaim: proves the boot maintenance rebuilds a bloated/degraded
+# store (ghost-page bloat -> ENOSPC ring stall) only when it should, keeps every
+# stored minute and resets the ENOSPC telemetry on success. POWER_HISTORY_TEST_HOOKS
+# compiles the test-only errno/fill injectors into power_history.c.
+"$cc" -std=c11 -Wall -Wextra -O2 -pthread \
+    -D_GNU_SOURCE -D_DEFAULT_SOURCE \
+    -Wno-unused-variable -Wno-unused-const-variable \
+    -DPOWER_HISTORY_TEST_HOOKS \
+    -DPOWER_HISTORY_MOUNT_PATH="\"$out/powerlog\"" \
+    -I"$here/host/include" \
+    -I"$repo/main" \
+    "$repo/main/power_history.c" \
+    "$here/test_history_auto_reclaim.c" \
+    -lm -o "$out/test_history_auto_reclaim"
+
+"$out/test_history_auto_reclaim"
+
 # Storage recovery: proves the background repair brings a RAM-only store back to
 # a persistent one (formatting as the last resort) when the history file cannot
 # be opened. The obstacle is a directory at the file path (fopen fails on it),

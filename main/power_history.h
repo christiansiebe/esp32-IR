@@ -252,6 +252,17 @@ esp_err_t power_history_import_sorted(const power_history_record_t *records,
  * when there was nothing to repair. */
 esp_err_t power_history_repair_ring(void);
 
+/* Auto-reclaim decision for the boot maintenance: true when the ring file is
+ * bloated (ghost pages) AND the partition fill is high or the last persist
+ * failed with ENOSPC -- the early signs of the ENOSPC ring stall. Pure and
+ * host-testable. */
+bool power_history_rebuild_needed(bool file_bloated, uint32_t used, uint32_t total,
+                                  int last_persist_errno);
+
+/* Boot maintenance: data-preserving rebuild of a bloated/degraded store. Never
+ * formats and never drops stored minutes. Called by the background repair task. */
+void power_history_auto_reclaim_if_degraded(void);
+
 /* Records the startup repair may hold in one RAM buffer for a given largest
  * free heap block: the compile-time upper bound (POWER_HISTORY_REPAIR_RAM_LIMIT)
  * clamped to (block - POWER_HISTORY_REPAIR_HEAP_HEADROOM). Pure, so the host
@@ -264,6 +275,14 @@ uint32_t power_history_repair_keep_limit_for(size_t largest_free_block,
  * exercised on the host (the firmware never calls this). */
 void power_history_test_set_status(uint32_t oldest_sequence, uint32_t latest_sequence,
                                    uint32_t record_count);
+
+/* Test-only: inject/read the last persist-failure errno so the host test can
+ * drive the auto-reclaim decision without a real ENOSPC. */
+void power_history_test_set_last_persist_failure(int errnum);
+int power_history_test_last_persist_errno(void);
+
+/* Test-only: inject the SPIFFS fill counters read by the auto-reclaim. */
+void power_history_test_set_spiffs_fill(uint32_t used, uint32_t total);
 #endif
 
 /* Upgrade an on-disk record to the current format in place, so a format-version

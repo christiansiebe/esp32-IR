@@ -51,6 +51,22 @@
  * graph even though the ring was full. The bound still keeps the HTTP task from
  * blocking indefinitely. */
 #define POWER_HISTORY_READ_LOCK_TIMEOUT_MS 2500u
+
+/* Auto-reclaim: the ring file fills with SPIFFS ghost pages (SPIFFS_ftruncate
+ * / COW rewrite shorten or rewrite the logical file but the cropped pages stay
+ * allocated until a GC pass marks them deleted). Left alone, a store that has
+ * ever grown near the physical ring capacity ends up with 'used' far above the
+ * live records and every further write hitting ENOSPC while reads still work --
+ * the ring "stalls" exactly like the reported fault. The boot maintenance
+ * reclaims the pages while there is still room to run the data-preserving
+ * rebuild: only when the ring file is measurably bloated (at least
+ * POWER_HISTORY_AUTO_REBUILD_BLOAT_x5/10th of the live size) AND either the
+ * partition fill is already at/above POWER_HISTORY_AUTO_REBUILD_FILL_PCT or the
+ * last persist failed with ENOSPC. A healthy, genuinely full ring (20000+ live
+ * minutes) is not bloated and is left alone. */
+#define POWER_HISTORY_AUTO_REBUILD_FILL_PCT 55u
+#define POWER_HISTORY_AUTO_REBUILD_BLOAT_x5 12u
+
 /* The startup repair must never block the boot: a damaged/full SPIFFS store
  * used to make a single lseek hang for minutes, wedging app_main before the
  * web server started and boot-looping the device. Two independent safeguards:
@@ -1272,6 +1288,10 @@ static void power_history_repair_worker(void *arg)
         ESP_LOGW(TAG, "History repair deferred/failed (%s); retrying next boot",
                  esp_err_to_name(err));
     }
+    /* With the ring sound again, reclaim the ghost-page bloat that would
+     * eventually stall the store with ENOSPC (see the AUTO_REBUILD constants),
+     * while the partition still has room for the rewrite. */
+    power_history_auto_reclaim_if_degraded();
     /* One-shot task: it must delete itself. A FreeRTOS task function that
      * returns is undefined behaviour; in this IDF build the task wrapper that
      * would turn it into a clear abort() is compiled out, so returning
@@ -1759,6 +1779,80 @@ esp_err_t power_history_rebuild_file(void)
 #endif
     xSemaphoreGive(g_history_mutex);
     return ESP_OK;
+}
+
+/* Decision for the boot auto-reclaim, split out so the host test can drive it
+ * with any fill/errno combination. `file_bloated` is either bloat signal from
+ * the caller (file bigger than healthy, or ghost pages beyond the file size).
+ * See the AUTO_REBUILD constants above. */
+bool power_history_rebuild_needed(bool file_bloated, uint32_t used, uint32_t total,
+                                  int last_persist_errno)
+{
+    if (!file_bloated) {
+        return false;
+    }
+    if (last_persist_errno == ENOSPC) {
+        return true;
+    }
+    return total > 0 && used * 100u / total >= POWER_HISTORY_AUTO_REBUILD_FILL_PCT;
+}
+
+/* Boot maintenance: when the store shows the ghost-page bloat that ends in the
+ * ENOSPC ring stall, run the data-preserving rebuild while the partition still
+ * has room for the COW rewrite. Called from the background repair task after
+ * the ring repair, so it never blocks boot and yields to the scheduler through
+ * the rebuild's own chunking. Never formats: a store too fragmented to rebuild
+ * is reported loudly for the operator instead of deleting the stored minutes. */
+void power_history_auto_reclaim_if_degraded(void)
+{
+    if (g_history_file == NULL) {
+        return;
+    }
+    long file_size = 0;
+    uint32_t used = 0;
+    uint32_t total = 0;
+    int last_errno = 0;
+    if (xSemaphoreTake(g_history_mutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
+        if (g_history_file != NULL && fseek(g_history_file, 0, SEEK_END) == 0) {
+            file_size = ftell(g_history_file);
+        }
+        used = g_storage_used_bytes;
+        total = g_storage_total_bytes;
+        last_errno = g_last_persist_errno;
+        xSemaphoreGive(g_history_mutex);
+    }
+    if (file_size <= 0) {
+        return;
+    }
+    uint32_t count = g_history_header.record_count;
+    long needed = (long)(2u * sizeof(power_history_header_t) +
+                         count * sizeof(power_history_record_t));
+    /* Two independent bloat signals: the file is far larger than the live
+     * records need (SPIFFS_ftruncate ghost tail), or the partition reports far
+     * more used than the file accounts for (unreaped deleted pages -- the same
+     * ghost-page problem with the logical length already compact). Either one
+     * means a COW rebuild will hand those pages back to the GC. */
+    bool bloated =
+        (needed > 0 &&
+         file_size > (needed * POWER_HISTORY_AUTO_REBUILD_BLOAT_x5) / 10) ||
+        (used > 0 && file_size > 0 &&
+         used > file_size + file_size / 3);
+    if (!power_history_rebuild_needed(bloated, used, total, last_errno)) {
+        return;
+    }
+    ESP_LOGW(TAG, "History auto-reclaim: file %ld / needed %ld, spiffs %u/%u, "
+                  "last errno %d -> data-preserving rebuild",
+             file_size, needed, (unsigned)used, (unsigned)total, last_errno);
+    esp_err_t err = power_history_rebuild_file();
+    if (err == ESP_OK) {
+        clear_persist_failure();
+        ESP_LOGW(TAG, "History auto-reclaim: rebuild ok, ghost pages reclaimed");
+    } else {
+        ESP_LOGE(TAG, "History auto-reclaim: rebuild failed (%s) -- the store may "
+                      "be fragment-locked; an operator format is the only fix, "
+                      "the stored minutes stay in place meanwhile",
+                 esp_err_to_name(err));
+    }
 }
 
 void power_history_set_restore_active(bool active)
@@ -2811,3 +2905,23 @@ esp_err_t power_history_aggregate(int64_t window_start_utc, int64_t bucket_secon
     return ESP_OK;
 }
 
+
+#ifdef POWER_HISTORY_TEST_HOOKS
+/* Test-only: the host tests drive the auto-reclaim decision by injecting the
+ * persist-failure errno and the SPIFFS fill the device would have measured. */
+void power_history_test_set_last_persist_failure(int errnum)
+{
+    g_last_persist_errno = errnum;
+}
+
+int power_history_test_last_persist_errno(void)
+{
+    return g_last_persist_errno;
+}
+
+void power_history_test_set_spiffs_fill(uint32_t used, uint32_t total)
+{
+    g_storage_used_bytes = used;
+    g_storage_total_bytes = total;
+}
+#endif
