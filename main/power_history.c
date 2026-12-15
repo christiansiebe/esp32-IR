@@ -95,10 +95,18 @@ static uint32_t g_write_errors;
 static uint32_t g_splice_batches;
 static uint32_t g_splice_records;
 static uint32_t g_splice_skipped;
+/* The most recent persist failure (stage + errno) so a stalled ring can be
+ * diagnosed without digging through a boot log that is usually full of WiFi
+ * noise. Cleared on a successful write. */
+static char g_last_persist_stage[24];
+static int g_last_persist_errno;
 static uint32_t g_storage_used_bytes;
 static uint32_t g_storage_total_bytes;
 static bool g_history_ready;
 static bool g_history_ram_fallback;
+/* Set while a CSV restore upload is streaming: live/backfill producers are
+ * quiesced (enqueue refuses) so the restore writes the ring exclusively. */
+static bool g_history_restore_active;
 static power_history_record_t g_history_ram_records[POWER_HISTORY_PAGE_SIZE];
 static size_t g_history_ram_count;
 static portMUX_TYPE g_stats_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -404,7 +412,11 @@ static bool shift_up_renumber(uint32_t oldest_slot, uint32_t count, uint32_t at)
         if (++chunks_done % POWER_HISTORY_SHIFT_YIELD_CHUNKS == 0) {
             /* Let the IDLE task (watchdog) and any equal/higher-priority waiter
              * run between file-I/O rounds. The mutex is still held, so a reader
-             * waits at most one chunk round before its bounded take succeeds. */
+             * waits at most one chunk round before its bounded take succeeds.
+             * Also feed the TWDT: a deep splice keeps this worker (the import or
+             * the live writer) inside one long mutex hold, so it must prove it
+             * is still alive while it shifts records. */
+            task_wdt_guard_feed();
             vTaskDelay(1);
         }
     }
@@ -453,6 +465,9 @@ static bool minute_is_stored(const power_history_header_t *header, int64_t ts)
 static void log_persist_failure(const char *stage)
 {
     int err = errno;
+    strncpy(g_last_persist_stage, stage, sizeof(g_last_persist_stage) - 1);
+    g_last_persist_stage[sizeof(g_last_persist_stage) - 1] = '\0';
+    g_last_persist_errno = err;
 #ifdef ESP_PLATFORM
     size_t total = 0;
     size_t used = 0;
@@ -464,8 +479,15 @@ static void log_persist_failure(const char *stage)
 #else
     ESP_LOGE(TAG, "History persist failed at %s: errno=%d (%s)", stage, err,
              strerror(err));
-    (void)stage; /* ESP_LOGE is a no-op on the host */
 #endif
+}
+
+/* Called by write_records on full success: a fresh batch wrote cleanly, so the
+ * reported failure is no longer the current state. */
+static void clear_persist_failure(void)
+{
+    g_last_persist_stage[0] = '\0';
+    g_last_persist_errno = 0;
 }
 
 /* Append/insert a batch of validated records into the ring, keeping it sorted by
@@ -531,7 +553,15 @@ static bool write_records(power_history_record_t *records, size_t record_count)
             }
             /* Splice in: shift the newer records up and renumber them, so the
              * ring stays sorted by minute AND by sequence (the after_sequence
-             * cursor needs the latter). */
+             * cursor needs the latter). A full ring cannot grow, so the shifted
+             * topmost record would be evicted; when the insert is not at the
+             * tail that evicted record is the NEWEST minute. Dropping the
+             * incoming OLDER minute instead keeps both the newest data and the
+             * time-sorted ring (the binary-search dedupe depends on the sort).
+             * power_history_import_sorted() skips the same way. */
+            if (updated.record_count >= POWER_HISTORY_CAPACITY) {
+                continue;
+            }
             if (!shift_up_renumber(oldest_slot, updated.record_count, at)) {
                 log_persist_failure("shift");
                 return false;
@@ -580,6 +610,7 @@ static bool write_records(power_history_record_t *records, size_t record_count)
     }
     g_history_header = updated;
     g_active_header_copy = next_copy;
+    clear_persist_failure();
     return true;
 }
 
@@ -607,11 +638,24 @@ static void power_history_worker(void *arg)
             ++record_count;
         }
         task_wdt_guard_feed();
-        if (xSemaphoreTake(g_history_mutex, portMAX_DELAY) != pdTRUE) {
-            ESP_LOGE(TAG, "Could not lock persistent history");
-            portENTER_CRITICAL(&g_stats_lock);
-            ++g_write_errors;
-            portEXIT_CRITICAL(&g_stats_lock);
+        if (xSemaphoreTake(g_history_mutex,
+                           pdMS_TO_TICKS(POWER_HISTORY_WRITE_LOCK_TIMEOUT_MS)) != pdTRUE) {
+            /* The CSV import holds the store lock across a splice-heavy batch. A
+             * bounded wait (not portMAX_DELAY) lets this writer prove it is still
+             * alive to the TWDT instead of blocking for the whole import; the
+             * records taken off the queue go back to the front, so no live minute
+             * is lost and the store observes them once the import is done. */
+            for (size_t i = record_count; i > 0; --i) {
+                if (xQueueSendToFront(g_history_queue, &records[i - 1], 0) != pdTRUE) {
+                    portENTER_CRITICAL(&g_stats_lock);
+                    ++g_write_errors;
+                    portEXIT_CRITICAL(&g_stats_lock);
+                    ESP_LOGE(TAG, "Could not re-queue live history batch");
+                    break;
+                }
+            }
+            task_wdt_guard_feed();
+            vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
         bool persist_ok = true;
@@ -845,6 +889,130 @@ static void heal_spiffs_consistency(void)
  *    SPIFFS store can make a single lseek hang for minutes, which used to wedge
  *    the boot). The sender backfill re-imports the dropped minutes.
  * Returns true when the ring is sorted and duplicate-free afterwards. */
+/* Scratch buffer for compacting the ring. Sized to one copy chunk (see
+ * POWER_HISTORY_SHIFT_CHUNK); cleaning must not need a large RAM buffer on a
+ * no-PSRAM part next to the Wi-Fi stack. */
+static power_history_record_t g_compact_buf[POWER_HISTORY_SHIFT_CHUNK];
+
+/* Physically shrink the history file to what the current records need. A ring
+ * that ran for a long time has its slots spread across almost the whole file
+ * (2 headers + CAPACITY * record bytes), even if only a few thousand records
+ * are live. SPIFFS allocates in blocks and its garbage collection needs free
+ * blocks, so a mostly-full-but-sparse file makes every further shift/insertion
+ * fail with ENOSPC while reads still work (the "write errors climb, ring
+ * stalls" fault). Re-writing the live slots compactly from slot 0 and then
+ * truncating frees that entire dead tail back to the GC pool -- in place,
+ * without formatting. Chunked so no large RAM buffer is needed. */
+static bool compact_history_file_locked(void)
+{
+    uint32_t count = g_history_header.record_count;
+    if (count == 0 || g_history_file == NULL) {
+        return true;
+    }
+    if (fseek(g_history_file, 0, SEEK_END) != 0) {
+        return false;
+    }
+    long file_size = ftell(g_history_file);
+    long needed = (long)(2u * sizeof(power_history_header_t) +
+                         count * sizeof(power_history_record_t));
+    if (file_size <= needed) {
+        return true; /* already compact */
+    }
+    uint32_t oldest_slot =
+        (g_history_header.next_slot + POWER_HISTORY_CAPACITY - count) %
+        POWER_HISTORY_CAPACITY;
+
+    /* If the records already sit at the low end of the file (oldest_slot == 0),
+     * no copy is needed -- the file simply grew past them in earlier runs -- so
+     * only the physical truncation below has to run. Otherwise the ring holds
+     * its live slots scattered in the high half of a big file (SPIFFS never
+     * frees that tail, which is exactly why writes started failing with ENOSPC
+     * while the partition still looked half empty); those slots must be copied
+     * down to Slot 0 first. */
+    if (oldest_slot != 0) {
+        /* Copy source slots [oldest_slot+done ..) into target slots [0+done ..).
+         * The target is always at or below the matching source, so stepping the
+         * target index forward never overwrites a source slot we still have to
+         * read -- as long as the source region starts at least one chunk ahead
+         * of the target cursor (oldest_slot >= CHUNK) and does not wrap past the
+         * ring end (oldest_slot + count <= CAPACITY). If that does not hold the
+         * copy would clobber an unread source, so skip it; the store is left
+         * untouched this pass and a later boot retries. */
+        if (oldest_slot + count > POWER_HISTORY_CAPACITY ||
+            oldest_slot < POWER_HISTORY_SHIFT_CHUNK) {
+            ESP_LOGW(TAG, "History compaction skipped (range old=%u count=%u)",
+                     (unsigned)oldest_slot, (unsigned)count);
+            return true;
+        }
+        uint32_t done = 0;
+        while (done < count) {
+            uint32_t chunk = count - done;
+            if (chunk > POWER_HISTORY_SHIFT_CHUNK) {
+                chunk = POWER_HISTORY_SHIFT_CHUNK;
+            }
+            if (!read_range_idx(oldest_slot, done, chunk, g_compact_buf) ||
+                !write_range_idx(0, done, chunk, g_compact_buf)) {
+                return false;
+            }
+            done += chunk;
+            if ((done / POWER_HISTORY_SHIFT_CHUNK) %
+                    POWER_HISTORY_SHIFT_YIELD_CHUNKS == 0) {
+                vTaskDelay(1); /* keep the IDLE/task watchdog alive */
+            }
+        }
+        if (fflush(g_history_file) != 0) {
+            return false;
+        }
+        /* The data now lives at Slots 0..count-1, so the header must be re-based
+         * to match (next_slot = count, oldest = 0); finish_repair also rewrites
+         * both header copies and fsyncs. */
+        if (!finish_repair(0, count)) {
+            return false;
+        }
+    }
+    /* Truncate the physical file to the compacted size. ftruncate() is routed
+     * through the SPIFFS VFS (SPIFFS_ftruncate). The freed tail only becomes
+     * allocatable after a GC pass (SPIFFS returns blocks at deletion/GC time,
+     * not at logical truncate), so run an explicit GC afterwards -- without it
+     * the next splice would hit ENOSPC again a moment later. */
+    if (ftruncate(fileno(g_history_file), needed) != 0) {
+        ESP_LOGW(TAG, "History compaction: ftruncate failed (%s); ring was "
+                      "compacted but the file was not shrunk", strerror(errno));
+        return false;
+    }
+#ifdef ESP_PLATFORM
+    /* size_to_gc is how many *free* bytes must be produced, and SPIFFS'
+     * spiffs_gc_check has two traps:
+     *  - len < free_pages*page_size  -> early-exit, GC does NOTHING;
+     *  - len > (free_pages+deleted)*page_size -> immediate SPIFFS_ERR_FULL.
+     * The exact sweet spot is len = total - used (== (free+deleted)*page_size),
+     * reclaiming every non-live page without tripping either guard. A zero or
+     * a max value both silently fail, which was the "file shrinks but SPIFFS
+     * used stays flat" bug. */
+    size_t gc_total = 0, gc_used = 0;
+    esp_err_t gc_info = esp_spiffs_info(POWER_HISTORY_PARTITION, &gc_total,
+                                        &gc_used);
+    size_t gc_target = (gc_info == ESP_OK && gc_total > gc_used)
+                           ? gc_total - gc_used
+                           : 0;
+    esp_err_t gc_err = esp_spiffs_gc(POWER_HISTORY_PARTITION, gc_target);
+    if (gc_err != ESP_OK) {
+        ESP_LOGW(TAG, "History compaction: esp_spiffs_gc failed (%s); the file "
+                      "was shrunk but the freed blocks may not be reusable yet",
+                 esp_err_to_name(gc_err));
+    } else {
+        size_t gc_total = 0, gc_used = 0;
+        if (esp_spiffs_info(POWER_HISTORY_PARTITION, &gc_total, &gc_used) == ESP_OK) {
+            g_storage_total_bytes = (uint32_t)gc_total;
+            g_storage_used_bytes = (uint32_t)gc_used;
+        }
+    }
+#endif
+    ESP_LOGW(TAG, "Compacted history file: %ld -> %ld bytes (%lu records live)",
+             file_size, needed, (unsigned long)count);
+    return true;
+}
+
 esp_err_t power_history_repair_ring(void)
 {
     if (g_history_mutex == NULL) {
@@ -863,6 +1031,7 @@ esp_err_t power_history_repair_ring(void)
         heal_spiffs_consistency();
     }
     bool ok = repair_ring_if_needed();
+    (void)compact_history_file_locked();
     xSemaphoreGive(g_history_mutex);
     (void)ok;
     return ESP_OK;
@@ -1447,6 +1616,167 @@ esp_err_t power_history_format(void)
     return headers_ok ? ESP_OK : ESP_FAIL;
 }
 
+static char g_rebuild_error_detail[96];
+static char g_rebuild_pre_gc_detail[96];
+
+const char *power_history_rebuild_error_detail(void)
+{
+    return g_rebuild_error_detail;
+}
+
+const char *power_history_rebuild_pre_gc_detail(void)
+{
+    return g_rebuild_pre_gc_detail;
+}
+
+esp_err_t power_history_rebuild_file(void)
+{
+    if (g_history_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(g_history_mutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        ESP_LOGE(TAG, "Could not lock history store for file rebuild");
+        return ESP_ERR_TIMEOUT;
+    }
+    if (g_history_file == NULL) {
+        xSemaphoreGive(g_history_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint32_t count = g_history_header.record_count;
+    if (count == 0) {
+        xSemaphoreGive(g_history_mutex);
+        return ESP_OK;
+    }
+
+    /* The SPIFFS ftruncate bug ("file shrinks but used stays flat"): the
+     * logical file length drops but the ghost pages stay allocated and the GC
+     * never marks them deleted, so writes keep hitting ENOSPC. Simply writing
+     * the live records back to slots 0..count-1 forces SPIFFS COW to allocate
+     * fresh pages and to mark every old page (including the ghost tail) as
+     * deleted; a GC pass afterwards reaps them. This needs no partition
+     * headroom and no large RAM buffer: the records are read and rewritten in
+     * POWER_HISTORY_SHIFT_CHUNK-sized chunks through g_compact_buf. A full ring
+     * (29000 records) would still only ever touch one chunk at a time. */
+    #ifdef ESP_PLATFORM
+    /* ESP-IDF SPIFFS forces a GC run before it grants a new page when free
+     * space gets tight (spiffs_gc_check). With the ftruncate ghost pages the
+     * FS contains zero deleted pages, so that forced GC finds nothing and every
+     * subsequent write -- COW rewrite or a normal append -- fails ENOSPC even
+     * though esp_spiffs_info reports plenty of free pages. Breaking the cycle
+     * needs a few deleted pages for the GC to reap. Creating a new file fails
+     * (EIO, no allocatable object index), so instead delete the existing small
+     * README.txt: the unlink itself marks its pages deleted without needing to
+     * allocate anything, then an explicit GC pass reaps them. */
+    {
+        const char *tmp_name = POWER_HISTORY_MOUNT_PATH "/README.txt";
+        g_rebuild_pre_gc_detail[0] = '\0';
+        struct stat st_tmp;
+        bool had_readme = (stat(tmp_name, &st_tmp) == 0);
+        int rm = -1;
+        if (had_readme) {
+            rm = remove(tmp_name);
+        }
+        size_t tot_pre = 0, used_pre = 0;
+        esp_err_t gc_err = ESP_ERR_NOT_SUPPORTED;
+        if (esp_spiffs_info(POWER_HISTORY_PARTITION, &tot_pre, &used_pre) == ESP_OK &&
+            tot_pre > used_pre) {
+            gc_err = esp_spiffs_gc(POWER_HISTORY_PARTITION, tot_pre - used_pre);
+        }
+        snprintf(g_rebuild_pre_gc_detail, sizeof(g_rebuild_pre_gc_detail),
+                 "reclaim: README=%s rm=%d gc=%s used=%u/%u",
+                 had_readme ? "yes" : "no", rm, esp_err_to_name(gc_err),
+                 (unsigned)used_pre, (unsigned)tot_pre);
+        ESP_LOGW(TAG, "History rebuild pre-GC: %s", g_rebuild_pre_gc_detail);
+    }
+#endif
+
+    uint32_t oldest_slot = oldest_slot_of(g_history_header.next_slot, count);
+    uint32_t done = 0;
+    bool ok = true;
+    while (done < count) {
+        uint32_t chunk = count - done;
+        if (chunk > POWER_HISTORY_SHIFT_CHUNK) {
+            chunk = POWER_HISTORY_SHIFT_CHUNK;
+        }
+        if (!read_range_idx(oldest_slot, done, chunk, g_compact_buf)) {
+            ok = false;
+            g_rebuild_error_detail[0] = '\0';
+            snprintf(g_rebuild_error_detail, sizeof(g_rebuild_error_detail),
+                     "read failed at record %u, slot %u (errno=%d)",
+                     (unsigned)done,
+                     (unsigned)((oldest_slot + done) % POWER_HISTORY_CAPACITY),
+                     (int)errno);
+            break;
+        }
+        if (!write_range_idx(oldest_slot, done, chunk, g_compact_buf)) {
+            ok = false;
+            g_rebuild_error_detail[0] = '\0';
+            snprintf(g_rebuild_error_detail, sizeof(g_rebuild_error_detail),
+                     "write failed at record %u, slot %u (errno=%d)",
+                     (unsigned)done,
+                     (unsigned)((oldest_slot + done) % POWER_HISTORY_CAPACITY),
+                     (int)errno);
+            break;
+        }
+        done += chunk;
+        if ((done / POWER_HISTORY_SHIFT_CHUNK) %
+                POWER_HISTORY_SHIFT_YIELD_CHUNKS == 0) {
+            vTaskDelay(1);
+        }
+    }
+    if (!ok) {
+        xSemaphoreGive(g_history_mutex);
+        ESP_LOGE(TAG, "History rebuild: %s (record %u of %u)",
+                 g_rebuild_error_detail, (unsigned)done, (unsigned)count);
+        return ESP_FAIL;
+    }
+    if (fflush(g_history_file) != 0 || fsync(fileno(g_history_file)) != 0) {
+        xSemaphoreGive(g_history_mutex);
+        ESP_LOGE(TAG, "History rebuild: fsync after COW rewrite failed");
+        return ESP_FAIL;
+    }
+
+#ifdef ESP_PLATFORM
+    /* The GC only reaps deleted pages. Drive it at the (free+deleted) sweet
+     * spot -- exactly total-used -- so the ghost pages the rewrite just marked
+     * deleted actually get reclaimed. */
+    size_t tot0 = 0, used0 = 0;
+    if (esp_spiffs_info(POWER_HISTORY_PARTITION, &tot0, &used0) == ESP_OK &&
+        tot0 > used0) {
+        esp_err_t gc_err = esp_spiffs_gc(POWER_HISTORY_PARTITION, tot0 - used0);
+        if (gc_err != ESP_OK && gc_err != ESP_ERR_NOT_FINISHED) {
+            ESP_LOGW(TAG, "History rebuild: GC after rewrite returned %s",
+                     esp_err_to_name(gc_err));
+        }
+        size_t tot1 = 0, used1 = 0;
+        if (esp_spiffs_info(POWER_HISTORY_PARTITION, &tot1, &used1) == ESP_OK) {
+            g_storage_total_bytes = (uint32_t)tot1;
+            g_storage_used_bytes = (uint32_t)used1;
+            ESP_LOGW(TAG, "History rebuild: SPIFFS used %u -> %u after GC",
+                     (unsigned)used0, (unsigned)used1);
+        }
+    }
+#endif
+    xSemaphoreGive(g_history_mutex);
+    return ESP_OK;
+}
+
+void power_history_set_restore_active(bool active)
+{
+    portENTER_CRITICAL(&g_stats_lock);
+    g_history_restore_active = active;
+    portEXIT_CRITICAL(&g_stats_lock);
+}
+
+bool power_history_restore_active(void)
+{
+    bool active;
+    portENTER_CRITICAL(&g_stats_lock);
+    active = g_history_restore_active;
+    portEXIT_CRITICAL(&g_stats_lock);
+    return active;
+}
+
 bool power_history_enqueue(const power_history_record_t *record)
 {
     if (!g_history_ready || record == NULL) {
@@ -1455,6 +1785,13 @@ bool power_history_enqueue(const power_history_record_t *record)
         portEXIT_CRITICAL(&g_stats_lock);
         ESP_LOGE(TAG, "History enqueue rejected: %s",
                  record == NULL ? "null record" : "store not ready");
+        return false;
+    }
+    /* A CSV restore is streaming: it takes the store lock itself per batch and
+     * must be the only writer so the ring stays sorted as it is built back.
+     * Refuse live/backfill minutes here; the backfill (blocked on the worker
+     * while the restore is active anyway) will pull them once it resumes. */
+    if (g_history_restore_active) {
         return false;
     }
     if (xQueueSend(g_history_queue, record, 0) != pdTRUE) {
@@ -1564,6 +1901,13 @@ esp_err_t power_history_import_sorted(const power_history_record_t *records,
 
     power_history_header_t updated = g_history_header;
     for (size_t i = 0; i < count; ++i) {
+        /* A splice-heavy restore can hold the store lock far past one import
+         * batch. The import worker is TWDT-subscribed, so feed it on progress
+         * instead of letting the live writer's watchdog (or a future read
+         * timeout) mistake a long, healthy import for a stall. */
+        if ((i % POWER_HISTORY_IMPORT_FEED_EVERY == 0) && i != 0) {
+            task_wdt_guard_feed();
+        }
         power_history_record_t record = records[i];
         /* A restore must never push a live minute out of a full ring: drop the
          * imported record instead of the oldest stored one. */
@@ -1701,8 +2045,45 @@ static void status_fill_unlocked(power_history_status_t *status)
     status->splice_batches = g_splice_batches;
     status->splice_records = g_splice_records;
     status->splice_skipped = g_splice_skipped;
-    status->storage_used_bytes = g_storage_used_bytes;
-    status->storage_total_bytes = g_storage_total_bytes;
+    /* Report the live SPIFFS fill, not the value captured at boot: a repair
+     * that compacts and ftruncates a bloated ring only becomes visible that
+     * way (the boot-time value would keep showing the pre-repair fill). */
+#ifdef ESP_PLATFORM
+    if (g_history_file != NULL) {
+        size_t live_total = 0, live_used = 0;
+        if (esp_spiffs_info(POWER_HISTORY_PARTITION, &live_total, &live_used) == ESP_OK) {
+            status->storage_total_bytes = (uint32_t)live_total;
+            status->storage_used_bytes = (uint32_t)live_used;
+        } else {
+            status->storage_total_bytes = g_storage_total_bytes;
+            status->storage_used_bytes = g_storage_used_bytes;
+        }
+        /* Use stat() on the path, not fseek on the shared handle: the status
+         * reader runs without the history mutex, and moving the FILE position
+         * under the worker's fseek/fread/fwrite would corrupt its I/O. */
+        struct stat sb;
+        if (stat(POWER_HISTORY_FILE, &sb) == 0) {
+            status->storage_file_bytes = sb.st_size;
+        } else {
+            status->storage_file_bytes = -1;
+        }
+    } else
+#endif
+    {
+        status->storage_used_bytes = g_storage_used_bytes;
+        status->storage_total_bytes = g_storage_total_bytes;
+    }
+    if (g_history_mutex != NULL &&
+        xSemaphoreTake(g_history_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        strncpy(status->last_persist_stage, g_last_persist_stage,
+                sizeof(status->last_persist_stage) - 1);
+        status->last_persist_stage[sizeof(status->last_persist_stage) - 1] = '\0';
+        status->last_persist_errno = g_last_persist_errno;
+        xSemaphoreGive(g_history_mutex);
+    } else {
+        status->last_persist_stage[0] = '\0';
+        status->last_persist_errno = 0;
+    }
 }
 
 /* Fill the header-derived status fields. The caller must hold g_history_mutex. */

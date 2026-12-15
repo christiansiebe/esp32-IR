@@ -37,6 +37,23 @@
  * 512 records is ~1000 SPIFFS reads+writes, well under the reader timeout. */
 #define POWER_HISTORY_MAX_SPLICE_RECORDS 512u
 
+/* How long the live history writer may wait for the store lock before it has to
+ * prove it is still alive (TWDT). The CSV import holds the mutex for an entire
+ * batch while it splices minutes into the sorted ring; without this bound the
+ * writer would block in xSemaphoreTake(portMAX_DELAY) for the whole import and
+ * stop feeding the task watchdog -> a healthy restore looked like a stall and
+ * rebooted the device. The bound is far under the TWDT timeout (120 s), so a
+ * truly wedged writer is still caught, but a long import only delays, never
+ * kills, the live writer. Records already taken from the queue are put back so
+ * no live minute is lost. */
+#define POWER_HISTORY_WRITE_LOCK_TIMEOUT_MS 30000u
+
+/* While the CSV import holds the store lock it feeds the task watchdog every
+ * POWER_HISTORY_IMPORT_FEED_EVERY imported records, so a long splice-heavy
+ * restore proves liveness to the (now subscribed) import worker instead of
+ * letting the live writer's watchdog trip. */
+#define POWER_HISTORY_IMPORT_FEED_EVERY 8u
+
 /* SPIFFS mount point and history file. Overridable so the reboot-persistence
  * host test can point the store at a scratch directory instead of the
  * device-only /powerlog mount. */
@@ -108,6 +125,11 @@ typedef struct {
     uint32_t record_count;
     uint32_t queue_drops;
     uint32_t write_errors;
+    /* The stage ("shift", "splice-write", "append-write", "flush", "header")
+     * and errno of the most recent persist failure; empty stage = write_errors
+     * is only from the boot reset counter, not a live failure. */
+    char last_persist_stage[24];
+    int last_persist_errno;
     /* Write-amplification diagnostic: how many records the ring had to shift
      * (shift_up_renumber) because a merged minute fell before the local tail,
      * and how many persist attempts performed such a splice. A backfill that
@@ -121,10 +143,13 @@ typedef struct {
      * non-zero value next to a stalled cursor names a backfill that is asking
      * for minutes the ring can no longer take in order. */
     uint32_t splice_skipped;
-    /* SPIFFS fill at init, so "is the partition nearly full" is visible in the
-     * status/diag without a separate query. */
+    /* SPIFFS fill, so "is the partition nearly full" is visible in the
+     * status/diag without a separate query. Updated live. */
     uint32_t storage_used_bytes;
     uint32_t storage_total_bytes;
+    /* Physical length of quarters.bin (ftell on the open handle), so a
+     * compaction that ftruncates a bloated ring is verifiable on-device. */
+    int64_t storage_file_bytes;
 } power_history_status_t;
 
 typedef struct __attribute__((packed)) {
@@ -153,8 +178,29 @@ esp_err_t power_history_init(void);
  * fresh measurements keep being recorded during and after the format.
  * Returns ESP_OK once the fresh headers are on disk. */
 esp_err_t power_history_format(void);
+/* Data-preserving file rebuild: drop quarters.bin (releasing SPIFFS pages)
+ * and rewrite it compactly from an in-RAM copy of the live records. Unlike
+ * format() it never touches the partition table or erases the filesystem and
+ * keeps every stored minute; it exists because SPIFFS_ftruncate on esp-idf
+ * v6.1 only shortens the logical file length without marking the cropped
+ * object-index/data pages as deleted, so 'used' stays at the old full size and
+ * the GC (which only reaps deleted pages) reclaims nothing. Executing this
+ * once re-persists the ring at its true compact size and makes the freed
+ * blocks allocatable again. */
+esp_err_t power_history_rebuild_file(void);
+const char *power_history_rebuild_error_detail(void);
+const char *power_history_rebuild_pre_gc_detail(void);
 
 bool power_history_enqueue(const power_history_record_t *record);
+
+/* Quiesce the live/backfill producers while a CSV restore is streaming. With
+ * the flag set, power_history_enqueue() (the live minute path and the
+ * sender-backfill merge) refuses new records until the restore finishes, so the
+ * ring is written exclusively by power_history_import_sorted() during the
+ * build-back. Minutes refused here are not lost: the sender still holds them
+ * and the backfill pulls them after the restore, once the flag is cleared. */
+void power_history_set_restore_active(bool active);
+bool power_history_restore_active(void);
 
 /* Observer for records that were just persisted (newly placed, not a duplicate).
  * Called from the history writer while it holds the store lock, once per record

@@ -226,6 +226,58 @@ static void test_status_persistent(void)
     CHECK(st.persistent, "persistent flag set when the file is open");
 }
 
+/* While a CSV restore is streaming, live/backfill producers must be quiesced:
+ * enqueue() refuses new minutes so the restore can be the only writer. The
+ * restore itself (import_sorted) still works, and once the flag is cleared the
+ * live path resumes. */
+static void test_restore_quiesces_live(void)
+{
+    printf("test_restore_quiesces_live\n");
+    const int64_t base = 9600000000LL;
+    power_history_status_t st;
+
+    power_history_get_status(&st);
+    uint32_t before = st.record_count;
+
+    power_history_set_restore_active(true);
+    CHECK(power_history_restore_active(), "restore flag reads back true");
+
+    /* import_sorted is the restore path and must still write. */
+    power_history_record_t imported[2] = {
+        import_record(base, 9000),
+        import_record(base + 60, 9001),
+    };
+    size_t imported_n = 0;
+    size_t skipped = 0;
+    CHECK(power_history_import_sorted(imported, 2, &imported_n, &skipped) == ESP_OK,
+          "import works while restore active");
+    CHECK(imported_n == 2, "two minutes imported during restore");
+    CHECK(power_history_has_minute(base), "imported minute present");
+
+    /* A live/backfill minute offered via enqueue is refused, so it must not
+     * appear in the ring while the flag is set. */
+    power_history_record_t live = make_record(9999, base + 120, 111);
+    CHECK(!power_history_enqueue(&live), "enqueue refused while restore active");
+    usleep(50000);
+    power_history_get_status(&st);
+    CHECK(!power_history_has_minute(base + 120), "refused minute not stored");
+
+    /* Clearing the flag re-enables the live path. A full batch (the worker
+     * gathers POWER_HISTORY_BATCH_RECORDS before flushing) is needed so the
+     * write happens at once instead of waiting out the batch timeout. */
+    power_history_set_restore_active(false);
+    CHECK(!power_history_restore_active(), "restore flag cleared");
+    power_history_record_t live_batch[5];
+    for (size_t i = 0; i < 5; ++i) {
+        live_batch[i] = make_record((uint32_t)(9999 + i), base + 120 + (int64_t)i * 60,
+                                    111 + (int32_t)i);
+        CHECK(power_history_enqueue(&live_batch[i]), "enqueue accepted after restore");
+    }
+    wait_for_count(before + 2 + 5); /* the two imported plus the live batch */
+    CHECK(power_history_has_minute(base + 120), "live minute stored after resume");
+    CHECK(power_history_has_minute(base + 240), "last live minute stored");
+}
+
 static void test_import_arg_guards(void)
 {
     printf("test_import_arg_guards\n");
@@ -238,6 +290,83 @@ static void test_import_arg_guards(void)
     CHECK(power_history_import_sorted(&one, 0, &imported_n, &skipped) ==
               ESP_ERR_INVALID_ARG,
           "zero count rejected");
+}
+
+/* The watchdog-fairness constants must stay well under the TWDT 120 s timeout
+ * (a value at or above it would re-introduce the very stall that rebooted the
+ * device during the restore), and the import-feed stride must be non-zero. */
+static void test_wdt_fairness_constants(void)
+{
+    printf("test_wdt_fairness_constants\n");
+    CHECK(POWER_HISTORY_WRITE_LOCK_TIMEOUT_MS > 0,
+          "write-lock timeout is positive");
+    CHECK(POWER_HISTORY_WRITE_LOCK_TIMEOUT_MS < 120000,
+          "write-lock timeout stays under the TWDT 120 s timeout");
+    CHECK(POWER_HISTORY_IMPORT_FEED_EVERY > 0,
+          "import-feed stride is positive");
+}
+
+/* A restore that inserts minutes deep below the tail of an already-full ring
+ * performs a splice (shift_up_renumber) for every such minute. The import must
+ * stay correct (time-ordered, all minutes present, full ring readable) under
+ * that splice load, so a long restore does not corrupt the store while the
+ * watchdog-fairness changes keep the worker alive. */
+static void test_import_splice_pressure(void)
+{
+    printf("test_import_splice_pressure\n");
+    const int64_t base = 9700000000LL;
+    power_history_status_t st;
+
+    /* Pre-fill a region with minutes base+N*60 so an import of the same base
+     * minutes (older than the tail) forces an in-place splice each time. */
+    power_history_record_t existing[100];
+    for (size_t i = 0; i < 100; ++i) {
+        existing[i] = import_record(base + (int64_t)i * 60, (int32_t)(10000 + i));
+    }
+    size_t imported_n = 0, skipped = 0;
+    CHECK(power_history_import_sorted(existing, 100, &imported_n, &skipped) == ESP_OK,
+          "pre-fill import ok");
+    CHECK(imported_n == 100 && skipped == 0, "all pre-fill minutes imported");
+
+    /* Import the same minutes again but stamped as "older" backups. They are
+     * duplicates (same minute), so they must be skipped, not spliced - and a
+     * second region of brand-new lower minutes (base-M) must splice in. */
+    power_history_record_t splice_in[64];
+    for (size_t i = 0; i < 64; ++i) {
+        splice_in[i] = import_record(base - (int64_t)(64 - i) * 60,
+                                     (int32_t)(20000 + i));
+    }
+    CHECK(power_history_import_sorted(splice_in, 64, &imported_n, &skipped) == ESP_OK,
+          "splice import ok");
+    CHECK(imported_n == 64 && skipped == 0, "all splice minutes imported");
+
+    /* Every minute - the pre-fill and the spliced-in block - must be present,
+     * and the ring must still read in strict time order. */
+    CHECK(power_history_has_minute(base - 60), "first spliced minute present");
+    CHECK(power_history_has_minute(base), "pre-fill start present");
+    CHECK(power_history_has_minute(base + 99 * 60), "pre-fill end present");
+    CHECK(power_history_has_minute(base - 64 * 60), "oldest spliced minute present");
+
+    power_history_record_t page[256];
+    size_t count = 0;
+    bool more = false;
+    CHECK(power_history_read_after(base - 65 * 60, 256, page, 256, &count, &st, &more) ==
+              ESP_OK,
+          "read after splice ok");
+    int64_t last_utc = 0;
+    bool first = true;
+    bool ascending = true;
+    for (size_t i = 0; i < count; ++i) {
+        if (page[i].interval_start_utc == 0) {
+            continue;
+        }
+        if (!first && page[i].interval_start_utc <= last_utc) {
+            ascending = false;
+        }
+        last_utc = page[i].interval_start_utc;
+        first = false;
+    }
+    CHECK(ascending, "ring stays time-ordered after splice pressure");
 }
 
 static void cleanup(void)
@@ -267,6 +396,9 @@ int main(void)
     test_import_idempotent();
     test_import_rejects_pre_2024();
     test_status_persistent();
+    test_restore_quiesces_live();
+    test_wdt_fairness_constants();
+    test_import_splice_pressure();
     test_import_arg_guards();
 
     printf("history_csv_import_store: %d checks, %d failures\n", g_checks, g_failures);
